@@ -1,0 +1,70 @@
+#include <metal_stdlib>
+using namespace metal;
+
+// Vertices use 48 bytes. Equipment uses rigid weights.
+struct Vertex {
+    packed_float3 position, normal;
+    ushort4 joints;
+    half4 weights;
+    uchar4 color;
+    uint reserved;
+};
+
+struct Scene {
+    float4 right, up, toward, center;
+    float4 framing; // xy scale, xy offset
+    uint4 offsets;  // two pose offsets and two muscle mask offsets
+    float4 blends;  // pose, mask, is body, is light mode
+};
+
+struct Varyings {
+    float4 position [[position]];
+    float3 normal, color;
+    float muscle;
+};
+
+vertex Varyings pose(uint id [[vertex_id]], device const Vertex *vertices [[buffer(0)]],
+                     device const half4 *tracks [[buffer(1)]], device const uchar *regions [[buffer(2)]],
+                     constant Scene &s [[buffer(3)]]) {
+    Vertex v = vertices[id];
+    float4 a = 0, b = 0, c = 0;
+    for (int i = 0; i < 4; ++i) {
+        if (v.weights[i] == 0) continue;
+        uint j = 3 * uint(v.joints[i]);
+        uint x = s.offsets.x + j, y = s.offsets.y + j;
+        float w = float(v.weights[i]);
+        a += w * mix(float4(tracks[x]), float4(tracks[y]), s.blends.x);
+        b += w * mix(float4(tracks[x+1]), float4(tracks[y+1]), s.blends.x);
+        c += w * mix(float4(tracks[x+2]), float4(tracks[y+2]), s.blends.x);
+    }
+    float4 local = float4(v.position, 1);
+    float3 p = float3(dot(a,local),dot(b,local),dot(c,local)) - s.center.xyz;
+    float3 n = float3(dot(a.xyz, v.normal),dot(b.xyz, v.normal),dot(c.xyz, v.normal));
+    float depth = dot(p, s.toward.xyz);
+    float w = 1.0 - depth / s.center.w;
+    float2 xy = float2(dot(p, s.right.xyz), dot(p, s.up.xyz));
+    Varyings out;
+    out.position = float4(xy * s.framing.xy + w * s.framing.zw, w - 0.5, w);
+    out.normal = float3(dot(n,s.right.xyz), dot(n,s.up.xyz), dot(n,s.toward.xyz));
+    out.color = float3(v.color.rgb) / 255.0;
+    out.muscle = s.blends.z > 0 ? mix(float(regions[s.offsets.z+id]), float(regions[s.offsets.w+id]), s.blends.y) / 255.0 : -1.0;
+    return out;
+}
+
+fragment half4 studio(Varyings in [[stage_in]], constant Scene &s [[buffer(3)]]) {
+    float3 n = normalize(in.normal);
+    float3 key = normalize(float3(-0.48,0.77,0.58));
+    float light = max(0.0, dot(n, key));
+    float rim = pow(1.0 - saturate(n.z), 3.0);
+    float sheen = pow(saturate(dot(n, normalize(key+float3(0,0,1)))), 24.0);
+    float fill = max(0.0, dot(n, normalize(float3(0.84,0.46,-0.46))));
+    float3 color = in.color;
+    if (in.muscle >= 0) {
+        float3 skin = mix(float3(0.84,0.86,0.89), float3(0.71,0.74,0.79), s.blends.w);
+        float3 warm = mix(float3(1.0,0.53,0.19), float3(1.0,0.265,0.105), in.muscle);
+        color *= mix(skin, warm, smoothstep(0.02,0.83,in.muscle));
+    }
+    color *= (0.46 + 0.56*light + 0.30*fill + 0.065*n.y);
+    color += float3(0.87,0.92,1.0)*(0.13*sheen + (0.22 - 0.15*s.blends.w)*rim);
+    return half4(half3(color),1);
+}
